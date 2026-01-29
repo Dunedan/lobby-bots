@@ -16,9 +16,12 @@
 
 """Collection of utility functions used by the XMPP-bots."""
 
+import hashlib
 import tomllib
 from argparse import ArgumentParser, Namespace
 from collections.abc import Sequence
+
+from slixmpp import JID
 
 
 class ArgumentParserWithConfigFile(ArgumentParser):
@@ -80,3 +83,10 @@ class ArgumentParserWithConfigFile(ArgumentParser):
             setattr(parsed_args, key, value)
 
         return parsed_args
+
+
+def pubsub_item_id_from_jid(jid: JID) -> str:
+    """Generate a PubSub item id out of a JID."""
+    id_hash = hashlib.blake2s()
+    id_hash.update(str(jid).encode())
+    return id_hash.hexdigest()

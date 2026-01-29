@@ -31,12 +31,13 @@ from slixmpp import ClientXMPP
 from slixmpp.exceptions import IqError
 from slixmpp.jid import JID
 from slixmpp.stanza import Iq
+from slixmpp.xmlstream import ET
 from slixmpp.xmlstream.handler import Callback
 from slixmpp.xmlstream.matcher import StanzaPath
 from slixmpp.xmlstream.stanzabase import register_stanza_plugin
 
 from xpartamupp.stanzas import GameListXmppPlugin
-from xpartamupp.utils import ArgumentParserWithConfigFile
+from xpartamupp.utils import ArgumentParserWithConfigFile, pubsub_item_id_from_jid
 
 
 if TYPE_CHECKING:
@@ -201,7 +202,7 @@ class XpartaMuPP(ClientXMPP):
         self.nick = nick
 
         self.pubsub_jid = JID("pubsub." + self.server)
-        self.pubsub_gamelist_node = f"0ad#{self.room.local}#gamelist#v1"
+        self.pubsub_gamelist_node = f"0ad#{self.room.local}#gamelist#v2"
         self.legacy_lists_disabled = disable_legacy_lists
 
         self.games = Games()
@@ -235,6 +236,7 @@ class XpartaMuPP(ClientXMPP):
         await self.plugin["xep_0045"].join_muc_wait(self.room, self.nick)
         self.send_presence()
         self.get_roster()
+        self.plugin["xep_0060"].purge(jid=self.pubsub_jid, node=self.pubsub_gamelist_node)
         logger.info("XpartaMuPP started")
 
     async def _shutdown(self, _event):
@@ -359,16 +361,16 @@ class XpartaMuPP(ClientXMPP):
             "pubsub#deliver_notifications": True,
             "pubsub#deliver_payloads": True,
             "pubsub#itemreply": "none",
-            "pubsub#max_payload_size": "250000",  # current maximum for ejabberd
+            "pubsub#max_payload_size": "51200",  # 50 KiB
             "pubsub#notification_type": "normal",
             "pubsub#notify_config": False,
             "pubsub#notify_delete": False,
-            "pubsub#notify_retract": False,
-            "pubsub#persist_items": False,
+            "pubsub#notify_retract": True,
+            "pubsub#persist_items": True,
             "pubsub#presence_based_delivery": True,
             "pubsub#publish_model": "publishers",
             "pubsub#purge_offline": False,
-            "pubsub#send_last_published_item": "on_sub_and_presence",
+            "pubsub#send_last_published_item": "never",
             "pubsub#subscribe": True,
         }
         for field, answer in answers.items():
@@ -419,7 +421,7 @@ class XpartaMuPP(ClientXMPP):
             return
 
         if self.games.remove_game(jid):
-            self._publish_game_list()
+            self._retract_game(jid)
             if not self.legacy_lists_disabled:
                 self._send_game_list()
 
@@ -472,10 +474,14 @@ class XpartaMuPP(ClientXMPP):
         command = iq["gamelist"]["command"]
         if command == "register":
             success = self.games.add_game(iq["from"], iq["gamelist"]["game"])
+            if success:
+                self._publish_game(iq["from"])
         elif command == "unregister":
             success = self.games.remove_game(iq["from"])
+            self._retract_game(iq["from"])
         elif command == "changestate":
             success = self.games.change_game_state(iq["from"], iq["gamelist"]["game"])
+            self._publish_game(iq["from"])
         else:
             logger.info('Received unknown game command: "%s"', command)
 
@@ -486,33 +492,33 @@ class XpartaMuPP(ClientXMPP):
 
         if success:
             try:
-                self._publish_game_list()
                 if not self.legacy_lists_disabled:
                     self._send_game_list()
             except Exception:
                 logger.exception('Failed to send game list after "%s" command', command)
 
-    def _publish_game_list(self):
-        """Publish the game list.
+    def _publish_game(self, jid: JID) -> None:
+        """Publish a game or an update for it.
 
-        This publishes the game list as an item to the configured
-        PubSub node.
+        This publishes a game as an item to the configured PubSub node.
         """
-        games = self.games.get_all_games()
-
-        online_jids = []
-        for nick in self.plugin["xep_0045"].get_roster(self.room):
-            online_jids.append(
-                JID(self.plugin["xep_0045"].get_jid_property(self.room, nick, "jid"))
-            )
-
-        stanza = GameListXmppPlugin()
-        for jid in games:
-            if jid in online_jids:
-                stanza.add_game(games[jid])
+        game = self.games.games[jid]
+        try:
+            del game["ip"]
+        except KeyError:
+            pass
 
         self.plugin["xep_0060"].publish(
-            jid=self.pubsub_jid, node=self.pubsub_gamelist_node, payload=stanza
+            jid=self.pubsub_jid,
+            node=self.pubsub_gamelist_node,
+            id=pubsub_item_id_from_jid(jid),
+            payload=ET.Element("game", game),
+        )
+
+    def _retract_game(self, jid: JID) -> None:
+        """Retract a game item from the PubSub node."""
+        self.plugin["xep_0060"].retract(
+            jid=self.pubsub_jid, node=self.pubsub_gamelist_node, id=pubsub_item_id_from_jid(jid)
         )
 
     def _send_game_list(self, to=None):
