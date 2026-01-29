@@ -396,7 +396,6 @@ class XpartaMuPP(ClientXMPP):
         if not jid.resource.startswith("0ad"):
             return
 
-        self._publish_game_list()
         if not self.legacy_lists_disabled:
             self._send_game_list(jid)
 
