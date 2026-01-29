@@ -33,6 +33,7 @@ from slixmpp import ClientXMPP
 from slixmpp.exceptions import IqError
 from slixmpp.jid import JID, InvalidJID
 from slixmpp.stanza import Iq
+from slixmpp.xmlstream import ET
 from slixmpp.xmlstream.handler import Callback
 from slixmpp.xmlstream.matcher import StanzaPath
 from slixmpp.xmlstream.stanzabase import register_stanza_plugin
@@ -43,7 +44,7 @@ from sqlalchemy.orm import scoped_session, sessionmaker
 from xpartamupp.elo import get_rating_adjustment
 from xpartamupp.lobby_ranking import Game, Player, PlayerInfo
 from xpartamupp.stanzas import BoardListXmppPlugin, GameReportXmppPlugin, ProfileXmppPlugin
-from xpartamupp.utils import ArgumentParserWithConfigFile
+from xpartamupp.utils import ArgumentParserWithConfigFile, pubsub_item_id_from_jid
 
 
 if TYPE_CHECKING:
@@ -347,9 +348,12 @@ class Leaderboard:
         name1 = JID(player1.jid).local
         name2 = JID(player2.jid).local
         self.rating_messages.append(
-            f"A rated game has ended. {name1} {result_qualitative} against {name2}. Rating "
-            f"Adjustment: {name1} ({player1.rating} -> {player1.rating + rating_adjustment1}) "
-            f"and {name2} ({player2.rating} -> {player2.rating + rating_adjustment2})."
+            (
+                (name1, name2),
+                f"A rated game has ended. {name1} {result_qualitative} against {name2}. Rating "
+                f"Adjustment: {name1} ({player1.rating} -> {player1.rating + rating_adjustment1}) "
+                f"and {name2} ({player2.rating} -> {player2.rating + rating_adjustment2}).",
+            )
         )
         player1.rating += rating_adjustment1
         player2.rating += rating_adjustment2
@@ -407,6 +411,22 @@ class Leaderboard:
         for player in players:
             ratings[player.jid] = {"name": JID(player.jid).local, "rating": player.rating}
         return ratings
+
+    def get_rating(self, jid: JID) -> int:
+        """Return the rating of a player.
+
+        Arguments:
+            jid (JID): JID of the player to get the rating for
+
+        Return:
+            int with the players rating
+        """
+        player = (
+            self.db.query(Player.rating)
+            .filter(func.lower(Player.jid) == str(JID(jid).bare + "/0ad").lower())
+            .first()
+        )
+        return player.rating if player else -1
 
     def get_rating_list(self, nicks):
         """Return the ratings of all online players.
@@ -620,7 +640,7 @@ class EcheLOn(ClientXMPP):
 
         self.pubsub_jid = JID("pubsub." + self.server)
         self.pubsub_leaderbord_node = f"0ad#{self.room.local}#boardlist#v1"
-        self.pubsub_ratinglist_node = f"0ad#{self.room.local}#ratinglist#v1"
+        self.pubsub_ratinglist_node = f"0ad#{self.room.local}#ratinglist#v2"
         self.legacy_lists_disabled = disable_legacy_lists
 
         self.leaderboard = leaderboard
@@ -666,6 +686,7 @@ class EcheLOn(ClientXMPP):
         await self.plugin["xep_0045"].join_muc_wait(self.room, self.nick)
         self.send_presence()
         self.get_roster()
+        self.plugin["xep_0060"].purge(jid=self.pubsub_jid, node=self.pubsub_ratinglist_node)
         logger.info("EcheLOn started")
 
     async def _shutdown(self, _event):
@@ -810,6 +831,26 @@ class EcheLOn(ClientXMPP):
         else:
             await self._check_pubsub_node_config(self.pubsub_leaderbord_node, new_node_config_form)
 
+        answers = {
+            "pubsub#access_model": "open",
+            "pubsub#deliver_notifications": True,
+            "pubsub#deliver_payloads": True,
+            "pubsub#itemreply": "none",
+            "pubsub#max_payload_size": "5120",  # 5 KiB
+            "pubsub#notification_type": "normal",
+            "pubsub#notify_config": False,
+            "pubsub#notify_delete": False,
+            "pubsub#notify_retract": True,
+            "pubsub#persist_items": True,
+            "pubsub#presence_based_delivery": True,
+            "pubsub#publish_model": "publishers",
+            "pubsub#purge_offline": False,
+            "pubsub#send_last_published_item": "never",
+            "pubsub#subscribe": True,
+        }
+        for field, answer in answers.items():
+            new_node_config_form.field[field].set_answer(answer)
+
         if self.pubsub_ratinglist_node not in node_names:
             await self._create_pubsub_node(self.pubsub_ratinglist_node, new_node_config_form)
         else:
@@ -833,7 +874,7 @@ class EcheLOn(ClientXMPP):
         jid_0ad_res.resource = "0ad"
         self.leaderboard.get_or_create_player(jid_0ad_res)
 
-        self._publish_rating_list()
+        self._publish_player_rating(nick)
         if not self.legacy_lists_disabled:
             self._broadcast_rating_list()
 
@@ -852,6 +893,8 @@ class EcheLOn(ClientXMPP):
 
         if not jid.resource.startswith("0ad"):
             return
+
+        self._retract_player_rating(jid)
 
         logger.debug("Client '%s' with nick '%s' disconnected", jid, nick)
 
@@ -939,11 +982,12 @@ class EcheLOn(ClientXMPP):
         rating_messages = self.leaderboard.get_rating_messages()
         if rating_messages:
             while rating_messages:
-                message = rating_messages.popleft()
+                players, message = rating_messages.popleft()
                 self.send_message(mto=self.room, mbody=message, mtype="groupchat", mnick=self.nick)
 
             self._publish_leaderboard()
-            self._publish_rating_list()
+            self._publish_player_rating(players[0])
+            self._publish_player_rating(players[1])
             if not self.legacy_lists_disabled:
                 self._broadcast_rating_list()
 
@@ -1001,31 +1045,28 @@ class EcheLOn(ClientXMPP):
         except Exception:
             logger.exception("Failed to send leaderboard to %s", iq["to"])
 
-    def _publish_rating_list(self):
-        """Publish the rating list.
-
-        This publishes the ratings of all currently online players as
-        an item to the configured PubSub node.
-        """
-        nicks = {}
-        for nick in self.plugin["xep_0045"].get_roster(self.room):
-            jid = JID(self.plugin["xep_0045"].get_jid_property(self.room, nick, "jid"))
-
-            if not jid.resource.startswith("0ad"):
-                continue
-
-            nicks[jid] = nick
-
-        ratings = self.leaderboard.get_rating_list(nicks)
-
-        stanza = BoardListXmppPlugin()
-        stanza.add_command("ratinglist")
-        for player in ratings.values():
-            stanza.add_item(player["name"], player["rating"])
-
-        self.plugin["xep_0060"].publish(
-            jid=self.pubsub_jid, node=self.pubsub_ratinglist_node, payload=stanza
+    def _retract_player_rating(self, jid: JID) -> None:
+        self.plugin["xep_0060"].retract(
+            jid=self.pubsub_jid, node=self.pubsub_ratinglist_node, id=pubsub_item_id_from_jid(jid)
         )
+
+    def _publish_player_rating(self, nick: str) -> None:
+        """Publish the rating of a player to a PubSub node.
+
+        This publishes the rating of an online players as an item to
+        the configured PubSub node.
+        """
+        jid = JID(self.plugin["xep_0045"].get_jid_property(self.room, nick, "jid"))
+        if jid:
+            self._retract_player_rating(jid)
+            self.plugin["xep_0060"].publish(
+                jid=self.pubsub_jid,
+                node=self.pubsub_ratinglist_node,
+                id=pubsub_item_id_from_jid(jid),
+                payload=ET.Element(
+                    "board", {"name": nick, "rating": str(self.leaderboard.get_rating(jid))}
+                ),
+            )
 
     def _broadcast_rating_list(self):
         """Broadcast the ratings of all online players."""
